@@ -1,10 +1,18 @@
-exports.version = 15;  // Rebuilt: master/slave mode, upgrade order, platform-safe sync, version-first skip, strong mirror deletion, debug-gated logs
+exports.version = 20;  // Rebuilt: shared communication-code gate with built-in default HFS88888888, master/slave mode, upgrade order, platform-safe sync, version-first skip, strong mirror deletion, checksummed queued transfers, LAN-Servers status link
 exports.apiRequired = 14;
-exports.description = "Master/slave plugin upgrades: the master broadcasts an upgrade order manually or on a configurable interval; slaves update compatible plugins from the master's plugins folder, exclude storage, skip plugins with the same version or an incompatible platform, and can delete local extras for a strong mirror on matching platforms.";
+exports.description = "Master/slave plugin upgrades: the master broadcasts an upgrade order manually or on a configurable interval; slaves update compatible plugins from the master's plugins folder only when both sides share the same synchronization communication code, with SHA-256 verification, sequential resumable transfers, platform filtering, version-first skipping, optional strong-mirror cleanup, and a public sync-status marker for LAN-Servers.";
+
+const DEFAULT_SYNC_CODE = 'HFS88888888';
 exports.repo = "hugo529100/hfs-Plugins-sync";
 exports.admin_js = 'admin.js';
 
 exports.config = {
+  syncCode: {
+    type: 'string',
+    defaultValue: DEFAULT_SYNC_CODE,
+    label: 'Sync communication code',
+    helperText: 'Built-in default: HFS88888888. All servers in one Plugins-sync group must use the same code. A fresh installation can use the default immediately; leave blank to use it. Change it on every server to restrict the group. A server with a different code cannot accept the master\'s orders or download its files.'
+  },
   isMaster: {
     type: 'boolean',
     defaultValue: false,
@@ -41,11 +49,18 @@ const MAGIC = 'HFS_PLUGINS_SYNC';
 const HEARTBEAT_MS = 15000;
 const ORDER_REPEAT_DELAYS = [600, 1500];
 const MAX_ORDER_ATTEMPTS = 3;
+const MAX_FILE_ATTEMPTS = 3;
+const FILE_RETRY_DELAYS = [500, 1500];
 const MANIFEST_TIMEOUT_MS = 8000;
 const FILE_TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_URLS = 20;
 const MAX_DONE_ORDERS = 200;
 const MANIFEST_CACHE_MS = 2000;
+
+let statusProvider = null;
+exports.customApi = {
+  pluginsSyncStatus: () => statusProvider ? statusProvider() : null
+};
 
 exports.init = async api => {
   const fs = require('fs');
@@ -71,8 +86,10 @@ exports.init = async api => {
     : crypto.randomBytes(16).toString('hex');
   const stagingRoot = path.join(api.storageDir, 'staging');
   const doneOrdersFile = path.join(api.storageDir, 'orders.json');
+  const lastSyncFile = path.join(api.storageDir, 'last-sync.json');
 
   let unloading = false;
+  let lastSynced = null;  // { orderId, at } of the last successfully completed slave order
   let masterToken = null;
   let masterOrder = null;
   let heartbeatTimer = null;
@@ -80,6 +97,7 @@ exports.init = async api => {
   let broadcastGeneration = 0;
   let slaveSocket = null;
   let lastMasterLog = '';
+  let lastRejectedMaster = '';
   let manifestCache = null;  // { at, data }
   let worker = null;
   const sockets = new Set();
@@ -104,9 +122,40 @@ exports.init = async api => {
     return !(value === false || value === 'false' || value === 0 || value === '0');
   }
 
+  function syncCode() {
+    const value = api.getConfig('syncCode');
+    const text = value == null ? '' : String(value).trim();
+    return text || DEFAULT_SYNC_CODE;
+  }
+
+  function membershipProof() {
+    return crypto.createHmac('sha256', syncCode())
+      .update('HFS-Plugins-sync membership v1')
+      .digest('hex');
+  }
+
+  function sameProof(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string') return false;
+    const left = Buffer.from(a);
+    const right = Buffer.from(b);
+    return left.length === right.length && crypto.timingSafeEqual(left, right);
+  }
+
+  function membershipAllowed(value) {
+    if (typeof value === 'string' && value)
+      return sameProof(value, membershipProof());
+    // Allow pre-v18 peers only while the public built-in code is still in use,
+    // so an existing cluster can upgrade itself without breaking downloads.
+    return syncCode() === DEFAULT_SYNC_CODE;
+  }
+
   const logDebug = (...args) => {
     if (debugEnabled()) api.log(...args);
   };
+
+  function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
 
   function stopped() {
     return unloading || isMaster();
@@ -201,6 +250,51 @@ exports.init = async api => {
 
   // ---------------------------------------------------------------- file scanning
 
+  const manifestHashCache = new Map();
+
+  function fileSha256(file, st, cache) {
+    if (cache) {
+      const cached = cache.get(file);
+      if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) return cached.hash;
+    }
+    let fd;
+    try {
+      fd = fs.openSync(file, 'r');
+      const hash = crypto.createHash('sha256');
+      const buffer = Buffer.alloc(1024 * 1024);
+      while (true) {
+        const bytes = fs.readSync(fd, buffer, 0, buffer.length, null);
+        if (!bytes) break;
+        hash.update(buffer.subarray(0, bytes));
+      }
+      const digest = hash.digest('hex');
+      if (cache) cache.set(file, { size: st.size, mtimeMs: st.mtimeMs, hash: digest });
+      return digest;
+    } finally {
+      if (fd !== undefined) {
+        try { fs.closeSync(fd); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  function parseByteRange(value, size) {
+    const match = /^bytes=(\d*)-(\d*)$/i.exec(String(value || '').trim());
+    if (!match || (!match[1] && !match[2])) return null;
+    let start;
+    let end;
+    if (!match[1]) {
+      const suffix = Number(match[2]);
+      if (!Number.isFinite(suffix) || suffix <= 0) return null;
+      start = Math.max(0, size - suffix);
+      end = size - 1;
+    } else {
+      start = Number(match[1]);
+      end = match[2] ? Number(match[2]) : size - 1;
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end < start || start >= size) return null;
+    return { start, end: Math.min(end, size - 1) };
+  }
+
   function scanFiles(dir) {
     const files = [];
     const walk = (current, rel) => {
@@ -223,7 +317,15 @@ exports.init = async api => {
         if (st.isDirectory()) {
           walk(abs, relPath);
         } else if (st.isFile()) {
-          files.push({ path: relPath, size: st.size, mode: st.mode & 0o777 });
+          let hash;
+          try {
+            hash = fileSha256(abs, st, manifestHashCache);
+          } catch (e) {
+            logDebug(`[master] cannot hash ${abs}: ${e.message || e}`);
+          }
+          const entry = { path: relPath, size: st.size, mode: st.mode & 0o777 };
+          if (hash) entry.hash = hash;
+          files.push(entry);
         }
       }
     };
@@ -379,6 +481,28 @@ exports.init = async api => {
     } catch { /* first run */ }
   }
 
+  function loadLastSync() {
+    try {
+      const data = JSON.parse(fs.readFileSync(lastSyncFile, 'utf8'));
+      if (data && typeof data.orderId === 'string' && data.orderId)
+        return { orderId: data.orderId, at: typeof data.at === 'number' ? data.at : null };
+    } catch { /* first run */ }
+    return null;
+  }
+
+  function rememberSynced(order) {
+    if (!order || typeof order.id !== 'string' || !order.id) return;
+    lastSynced = { orderId: order.id, at: Date.now() };
+    try {
+      fs.mkdirSync(api.storageDir, { recursive: true });
+      const temp = lastSyncFile + '.tmp';
+      fs.writeFileSync(temp, JSON.stringify(lastSynced));
+      fs.renameSync(temp, lastSyncFile);
+    } catch (e) {
+      logDebug(`[slave] cannot persist last sync: ${e.message || e}`);
+    }
+  }
+
   function pruneDoneOrders() {
     while (doneOrders.size > MAX_DONE_ORDERS) {
       let oldestId = null;
@@ -425,6 +549,14 @@ exports.init = async api => {
     }
   }
 
+  function requestMembership(ctx) {
+    try {
+      return typeof ctx.get === 'function' ? ctx.get('x-plugins-sync-membership') : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   function authorize(ctx) {
     if (!isMaster() || !tokenOk(requestToken(ctx))) {
       ctx.status = 404;
@@ -439,11 +571,28 @@ exports.init = async api => {
       ctx.body = 'Plugins-sync client is too old; update the plugin to version 8 or newer';
       return false;
     }
+    if (!membershipAllowed(requestMembership(ctx))) {
+      ctx.status = 403;
+      ctx.body = 'Plugins-sync communication code does not match';
+      return false;
+    }
     return true;
   }
 
   if (typeof api.registerPublicRoute === 'function') {
     try {
+      api.registerPublicRoute('status', ctx => {
+        ctx.set('Cache-Control', 'no-store');
+        ctx.type = 'application/json; charset=utf-8';
+        ctx.body = JSON.stringify({
+          m: MAGIC,
+          v: PROTOCOL,
+          role: isMaster() ? 'master' : 'slave',
+          hostname: os.hostname(),
+          order: isMaster() && masterOrder ? { id: masterOrder.id, ts: masterOrder.ts } : null,
+          lastSync: lastSynced || null
+        });
+      });
       api.registerPublicRoute('manifest', ctx => {
         if (!authorize(ctx)) return;
         ctx.set('Cache-Control', 'no-store');
@@ -466,7 +615,22 @@ exports.init = async api => {
         }
         ctx.set('Cache-Control', 'no-store');
         ctx.set('X-Content-Type-Options', 'nosniff');
+        ctx.set('Accept-Ranges', 'bytes');
         ctx.type = 'application/octet-stream';
+        const range = ctx.get('range');
+        if (range) {
+          const parsed = parseByteRange(range, st.size);
+          if (!parsed) {
+            ctx.status = 416;
+            ctx.set('Content-Range', `bytes */${st.size}`);
+            return;
+          }
+          ctx.status = 206;
+          ctx.set('Content-Range', `bytes ${parsed.start}-${parsed.end}/${st.size}`);
+          ctx.length = parsed.end - parsed.start + 1;
+          ctx.body = fs.createReadStream(file, { start: parsed.start, end: parsed.end });
+          return;
+        }
         ctx.length = st.size;
         ctx.body = fs.createReadStream(file);
       });
@@ -599,6 +763,7 @@ exports.init = async api => {
       masterId,
       hostname: os.hostname(),
       token: masterToken,
+      membership: membershipProof(),
       urls,
       manifestPath,
       filePath,
@@ -657,7 +822,7 @@ exports.init = async api => {
         broadcastState().catch(e => logDebug(`[master] broadcast failed: ${e.message || e}`));
       }, delay);
     }
-    return { id: masterOrder.id, targets: sent };
+    return { id: masterOrder.id, ts: masterOrder.ts, targets: sent };
   }
 
   function startMaster() {
@@ -738,6 +903,13 @@ exports.init = async api => {
 
     const masterName = typeof data.hostname === 'string' ? data.hostname.slice(0, 80) : '';
     const masterKey = data.masterId + '|' + masterName;
+    if (!membershipAllowed(data.membership)) {
+      if (masterKey !== lastRejectedMaster) {
+        lastRejectedMaster = masterKey;
+        logDebug(`[slave] ignoring master ${masterName || 'unknown'}: sync communication code does not match`);
+      }
+      return;
+    }
     if (masterKey !== lastMasterLog) {
       lastMasterLog = masterKey;
       logDebug(`[slave] master detected: ${masterName || 'unknown'}${rinfo && rinfo.address ? ' (' + rinfo.address + ')' : ''}, waiting for order`);
@@ -804,6 +976,7 @@ exports.init = async api => {
           logDebug(`[slave] syncing for order ${id} (attempt ${record.attempts}/${MAX_ORDER_ATTEMPTS})`);
           try {
             await runSync(record.order);
+            rememberSynced(record.order);
             rememberDone(id);
             orderStates.delete(id);
             logDebug(`[slave] upgrade order ${id} done`);
@@ -850,7 +1023,8 @@ exports.init = async api => {
           headers: {
             'cache-control': 'no-store',
             'x-plugins-sync-token': order.token,
-            'x-plugins-sync-protocol': String(PROTOCOL)
+            'x-plugins-sync-protocol': String(PROTOCOL),
+            'x-plugins-sync-membership': membershipProof()
           }
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -872,40 +1046,135 @@ exports.init = async api => {
     throw new Error(`cannot reach master${lastError ? ': ' + (lastError.message || lastError) : ''}`);
   }
 
-  async function downloadFile(url, dest, expectedSize, token) {
-    let res;
-    try {
-      res = await fetch(url, {
-        signal: AbortSignal.timeout(FILE_TIMEOUT_MS),
-        headers: {
-          'cache-control': 'no-store',
-          'x-plugins-sync-token': token,
-          'x-plugins-sync-protocol': String(PROTOCOL)
-        }
-      });
-    } catch (e) {
-      throw new Error(`download failed: ${e.message || e}`);
-    }
-    if (!res.ok) throw new Error(`download HTTP ${res.status}`);
+  async function downloadFile(url, dest, expectedSize, expectedHash, token) {
     const part = dest + '.part';
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    try {
-      if (res.body && typeof Readable.fromWeb === 'function') {
-        await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(part));
-      } else {
-        const buffer = Buffer.from(await res.arrayBuffer());
-        fs.writeFileSync(part, buffer);
+    let lastError = null;
+
+    for (let attempt = 1; attempt <= MAX_FILE_ATTEMPTS; attempt++) {
+      if (stopped()) throw new Error('mode changed; sync aborted');
+      if (attempt > 1) {
+        const delay = FILE_RETRY_DELAYS[Math.min(attempt - 2, FILE_RETRY_DELAYS.length - 1)] || 0;
+        if (delay > 0) await sleep(delay);
       }
-      const size = fs.statSync(part).size;
-      if (typeof expectedSize === 'number' && size !== expectedSize) {
-        throw new Error(`size mismatch (${size} != ${expectedSize})`);
+      try {
+        const hasExpectedSize = typeof expectedSize === 'number';
+        let partExists = false;
+        let partSize = 0;
+        try {
+          const st = fs.statSync(part);
+          if (!st.isFile()) throw new Error('partial path is not a file');
+          partExists = true;
+          partSize = st.size;
+        } catch (e) {
+          if (e.code !== 'ENOENT') throw e;
+        }
+        if (hasExpectedSize && partSize > expectedSize) {
+          fs.rmSync(part, { force: true });
+          partExists = false;
+          partSize = 0;
+        }
+
+        const finalize = () => {
+          try { fs.rmSync(dest, { force: true }); } catch { /* ignore */ }
+          fs.renameSync(part, dest);
+        };
+
+        // A previous attempt may have received every byte but failed while
+        // moving the file into position. Verify locally before asking again.
+        if (hasExpectedSize && partExists && partSize === expectedSize) {
+          const st = fs.statSync(part);
+          if (!expectedHash || fileSha256(part, st) === expectedHash) {
+            finalize();
+            return;
+          }
+          fs.rmSync(part, { force: true });
+          partExists = false;
+          partSize = 0;
+        }
+
+        const headers = {
+          'cache-control': 'no-store',
+          'x-plugins-sync-token': token,
+          'x-plugins-sync-protocol': String(PROTOCOL),
+          'x-plugins-sync-membership': membershipProof()
+        };
+        if (partExists && partSize > 0) headers.range = `bytes=${partSize}-`;
+
+        let res;
+        try {
+          res = await fetch(url, {
+            signal: AbortSignal.timeout(FILE_TIMEOUT_MS),
+            headers
+          });
+        } catch (e) {
+          throw new Error(`download failed: ${e.message || e}`);
+        }
+
+        if (res.status === 416 && partExists && partSize > 0) {
+          try { await res.body?.cancel(); } catch { /* ignore */ }
+          const st = fs.statSync(part);
+          if ((!hasExpectedSize || st.size === expectedSize) &&
+              (!expectedHash || fileSha256(part, st) === expectedHash)) {
+            finalize();
+            return;
+          }
+          fs.rmSync(part, { force: true });
+          throw new Error('download HTTP 416');
+        }
+        if (!res.ok) {
+          try { await res.body?.cancel(); } catch { /* ignore */ }
+          throw new Error(`download HTTP ${res.status}`);
+        }
+
+        let append = false;
+        if (res.status === 206) {
+          const contentRange = String(res.headers.get('content-range') || '');
+          if (partExists && partSize > 0 && contentRange.startsWith(`bytes ${partSize}-`)) append = true;
+          else throw new Error('unexpected partial response');
+        } else if (res.status !== 200) {
+          throw new Error(`download HTTP ${res.status}`);
+        }
+
+        const flags = append ? 'a' : 'w';
+        if (res.body && typeof Readable.fromWeb === 'function') {
+          await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(part, { flags }));
+        } else {
+          const buffer = Buffer.from(await res.arrayBuffer());
+          if (append) fs.appendFileSync(part, buffer);
+          else fs.writeFileSync(part, buffer);
+        }
+
+        const st = fs.statSync(part);
+        if (hasExpectedSize && st.size !== expectedSize) {
+          throw new Error(`size mismatch (${st.size} != ${expectedSize})`);
+        }
+        if (expectedHash) {
+          const actual = fileSha256(part, st);
+          if (actual !== expectedHash) {
+            fs.rmSync(part, { force: true });
+            throw new Error('checksum mismatch');
+          }
+        }
+
+        finalize();
+        return;
+      } catch (e) {
+        lastError = e;
+        const message = String(e.message || e);
+        const discard = /checksum mismatch|unexpected partial response|download HTTP 4|mode changed/i.test(message);
+        try {
+          if (discard) fs.rmSync(part, { force: true });
+          else {
+            const st = fs.statSync(part);
+            if (typeof expectedSize === 'number' && st.size > expectedSize) fs.rmSync(part, { force: true });
+          }
+        } catch { /* no partial file */ }
+        if (attempt >= MAX_FILE_ATTEMPTS) throw e;
+        logDebug(`[slave] download retry ${attempt}/${MAX_FILE_ATTEMPTS} for ${dest}: ${message}`);
       }
-      try { fs.rmSync(dest, { force: true }); } catch { /* ignore */ }
-      fs.renameSync(part, dest);
-    } catch (e) {
-      try { fs.rmSync(part, { force: true }); } catch { /* ignore */ }
-      throw e;
     }
+    throw lastError || new Error('download failed');
   }
 
   async function syncPlugin(remote, base, order) {
@@ -929,7 +1198,7 @@ exports.init = async api => {
         if (!isInside(stageDir, dest)) throw new Error(`invalid file path: ${file.path}`);
         const query = new URLSearchParams({ plugin: name, path: rel });
         const url = joinUrl(base, order.filePath) + '?' + query.toString();
-        await downloadFile(url, dest, typeof file.size === 'number' ? file.size : undefined, order.token);
+        await downloadFile(url, dest, typeof file.size === 'number' ? file.size : undefined, file.hash, order.token);
       }
 
       // Move plugin.js last, so HFS reloads the plugin only after the rest of its files are in place.
@@ -1092,6 +1361,12 @@ exports.init = async api => {
   }
 
   loadDoneOrders();
+  lastSynced = loadLastSync();
+  statusProvider = () => ({
+    role: isMaster() ? 'master' : 'slave',
+    order: isMaster() && masterOrder ? { id: masterOrder.id, ts: masterOrder.ts } : null,
+    lastSync: lastSynced
+  });
   api.subscribeConfig('isMaster', applyMode);
   api.subscribeConfig('autoOrderHours', () => {
     if (isMaster()) autoOrderBase = Date.now();
@@ -1108,6 +1383,7 @@ exports.init = async api => {
     },
     unload() {
       unloading = true;
+      statusProvider = null;
       try { stopSlave(); } catch { /* ignore */ }
       try { stopMaster(); } catch { /* ignore */ }
       for (const socket of [...sockets]) {
